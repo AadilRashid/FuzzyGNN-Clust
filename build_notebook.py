@@ -49,8 +49,8 @@ md("""# FuzzyGNN-Clust: Uncertainty-Aware Graph Neural Clustering
 md("## Cell 1 — Install Dependencies")
 code("""!pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cu118
 !pip install -q scikit-learn scipy numpy matplotlib seaborn umap-learn
-!pip install -q transformers
-!pip install -q kaggle
+!pip install -q transformers timm
+!pip install -q kagglehub
 print('All dependencies installed.')""")
 
 # ── Cell 2: Clone ─────────────────────────────────────────────────────────────
@@ -87,12 +87,12 @@ md("""## Cell 4 — Configuration
 | Option | Values |
 |--------|--------|
 | `DATASET` | `'synthetic'`, `'cnmc'`, `'aml'` |
-| `BACKBONE` | `'resnet50'`, `'dinov2'` |
+| `BACKBONE` | `'resnet50'`, `'virchow2'`, `'dinov2'` |
 | `SEEDS` | list of ints for multi-seed runs |
 | `USE_KAGGLE` | `True` to auto-download via Kaggle API |""")
 code("""# ── EDIT HERE ────────────────────────────────────────────────────────────────
 DATASET      = 'synthetic'  # 'synthetic' | 'cnmc' | 'aml'
-BACKBONE     = 'resnet50'   # 'resnet50'  | 'dinov2'
+BACKBONE     = 'resnet50'   # 'resnet50'  | 'virchow2' | 'dinov2'
 SEEDS        = [42]         # [42, 123, 256, 512, 1024] for multi-seed
 USE_KAGGLE   = False        # True if kaggle.json uploaded
 N_SYNTHETIC  = 600
@@ -124,7 +124,6 @@ code("""if DATASET == 'synthetic':
     print('Using synthetic data — no download needed.')
 
 elif USE_KAGGLE and DATASET == 'cnmc':
-    !pip install -q kagglehub
     import kagglehub
     os.environ['KAGGLE_API_TOKEN'] = 'YOUR_KAGGLE_API_TOKEN_HERE'
     dataset_path = kagglehub.dataset_download('andrewmvd/leukemia-classification')
@@ -153,8 +152,12 @@ else:
 # ── Cell 6: Backbone ──────────────────────────────────────────────────────────
 md("""## Cell 6 — Load Backbone Model
 
-Loads ResNet50 (ImageNet) or DINOv2-large.  
-Both frozen — only the projection head is trainable.""")
+Supports three backbones:
+- `resnet50` — ImageNet pretrained, the paper's primary backbone
+- `virchow2` — Pathology foundation model (3.1M WSIs, 632M params). Requires HuggingFace login.
+- `dinov2` — DINOv2-large, open, no approval needed
+
+All backbones are frozen — only the projection head is trainable.""")
 code("""import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models, transforms
@@ -171,6 +174,16 @@ class FeatureExtractor(nn.Module):
             base = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V1)
             self.backbone = nn.Sequential(*list(base.children())[:-1])
             in_dim = 2048
+        elif backbone == 'virchow2':
+            from transformers import AutoModel
+            from huggingface_hub import login
+            # Uncomment and set your HuggingFace token if needed:
+            # login(token='YOUR_HF_TOKEN_HERE')
+            self.backbone = AutoModel.from_pretrained(
+                'paige-ai/Virchow2', trust_remote_code=True,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32
+            )
+            in_dim = 1280  # ViT-H/14
         elif backbone == 'dinov2':
             from transformers import AutoModel
             self.backbone = AutoModel.from_pretrained('facebook/dinov2-large')
@@ -185,9 +198,19 @@ class FeatureExtractor(nn.Module):
 
     def _forward_features(self, x):
         if self.backbone_name == 'resnet50':
-            return self.backbone(x).flatten(1)
-        out = self.backbone(pixel_values=x)
-        return out.last_hidden_state[:, 0, :]  # CLS token
+            return self.backbone(x.float()).flatten(1)
+        elif self.backbone_name == 'virchow2':
+            x16 = x.half() if torch.cuda.is_available() else x.float()
+            if hasattr(self.backbone, 'timm_model'):
+                feats = self.backbone.timm_model.forward_features(x16)
+                feats = feats[:, 0, :] if len(feats.shape) == 3 else feats.mean(dim=[2,3])
+            else:
+                out = self.backbone(pixel_values=x16)
+                feats = out.last_hidden_state[:, 0, :] if hasattr(out, 'last_hidden_state') else out
+            return feats.float()
+        else:  # dinov2
+            out = self.backbone(pixel_values=x)
+            return out.last_hidden_state[:, 0, :]
 
     def _enable_dropout(self):
         for m in self.modules():
@@ -513,11 +536,48 @@ print(f'Flagged        : {flagged.sum()} / {len(flagged)} ({100*flagged.mean():.
 # ── Cell 12: Evaluation metrics ───────────────────────────────────────────────
 md("""## Cell 12 — Evaluation Metrics
 
-Computes Silhouette Score, Davies-Bouldin Index, Calinski-Harabasz Score  
-for the full dataset and the high-confidence unflagged subset.""")
-code("""from sklearn.metrics import davies_bouldin_score, calinski_harabasz_score
+Computes internal metrics (Silhouette, DBI, CHS) and, if ground-truth labels
+are available, external metrics (ARI, NMI) against known cell types.
 
-def evaluate(Z, labels, tag=''):
+Ground-truth labels are loaded from the dataset folder structure
+(subdirectory names = class names). They are used **only for post-hoc
+evaluation** — never exposed during feature extraction, graph construction,
+GAT training, or clustering.""")
+code("""from sklearn.metrics import (
+    davies_bouldin_score, calinski_harabasz_score,
+    adjusted_rand_score, normalized_mutual_info_score
+)
+
+# ── Load ground-truth labels if available ─────────────────────────────────────
+labels_true = None
+if DATASET != 'synthetic' and DATA_DIR and os.path.isdir(DATA_DIR):
+    # Infer labels from subdirectory names (standard ImageFolder layout)
+    classes = sorted([d for d in os.listdir(DATA_DIR)
+                      if os.path.isdir(os.path.join(DATA_DIR, d))])
+    if classes:
+        path_to_label = {}
+        for idx, cls in enumerate(classes):
+            cls_dir = os.path.join(DATA_DIR, cls)
+            for r, _, fs in os.walk(cls_dir):
+                for f in fs:
+                    if os.path.splitext(f)[1].lower() in ImageFolderFlat.EXT:
+                        path_to_label[os.path.join(r, f)] = idx
+        if isinstance(dataset, ImageFolderFlat):
+            raw_labels = [path_to_label.get(p, -1) for p in dataset.paths]
+            if any(l >= 0 for l in raw_labels):
+                labels_true = np.array(raw_labels)
+                print(f'Ground-truth labels loaded: {len(classes)} classes -> {classes}')
+                print(f'Labeled samples: {(labels_true >= 0).sum()} / {len(labels_true)}')
+
+if labels_true is None:
+    # Synthetic: use the known ground-truth from dataset
+    if DATASET == 'synthetic' and hasattr(dataset, "labels"):
+        labels_true = np.array(dataset.labels)
+        print(f'Synthetic ground-truth loaded: {len(np.unique(labels_true))} classes')
+    else:
+        print('No ground-truth labels available — skipping ARI/NMI.')
+
+def evaluate(Z, labels, tag='', labels_true_ext=None):
     if len(np.unique(labels)) < 2:
         return {'silhouette': float('nan'), 'dbi': float('nan'), 'chs': float('nan')}
     m = {
@@ -525,15 +585,21 @@ def evaluate(Z, labels, tag=''):
         'dbi':        float(davies_bouldin_score(Z, labels)),
         'chs':        float(calinski_harabasz_score(Z, labels)),
     }
+    if labels_true_ext is not None and len(labels_true_ext) == len(labels):
+        valid = labels_true_ext >= 0
+        if valid.sum() > 1:
+            m['ari'] = float(adjusted_rand_score(labels_true_ext[valid], labels[valid]))
+            m['nmi'] = float(normalized_mutual_info_score(labels_true_ext[valid], labels[valid]))
     if tag:
-        print(f'  [{tag}] Silhouette={m["silhouette"]:.4f}  DBI={m["dbi"]:.4f}  CHS={m["chs"]:.1f}')
+        ari_str = f'  ARI={m["ari"]:.4f}  NMI={m["nmi"]:.4f}' if 'ari' in m else ''
+        print(f'  [{tag}] SS={m["silhouette"]:.4f}  DBI={m["dbi"]:.4f}  CHS={m["chs"]:.1f}{ari_str}')
     return m
 
-print('Clustering metrics:')
-metrics_full      = evaluate(Z,          hard_labels,          tag='Full dataset')
-metrics_unflagged = evaluate(Z[~flagged], hard_labels[~flagged], tag='Unflagged subset')
+print('\\nClustering metrics:')
+metrics_full      = evaluate(Z, hard_labels, tag='Full dataset',      labels_true_ext=labels_true)
+metrics_unflagged = evaluate(Z[~flagged], hard_labels[~flagged], tag='Unflagged subset',
+                             labels_true_ext=labels_true[~flagged] if labels_true is not None else None)
 
-# Per-cluster stats
 print('\\nPer-cluster statistics:')
 print(f'{"Cluster":<10} {"Size":<8} {"Pct":<8} {"u_max":<10} {"Omega":<10}')
 for c in range(best_c):
@@ -541,6 +607,52 @@ for c in range(best_c):
     u_max_c = float(U[mask].max(axis=1).mean())
     omega_c = float(omega[mask].mean())
     print(f'{c:<10} {mask.sum():<8} {100*mask.mean():<8.1f} {u_max_c:<10.3f} {omega_c:<10.4f}')""")
+
+# ── Cell 13: Permutation test ──────────────────────────────────────────────────
+md("""## Cell 13 — Permutation Test (Statistical Significance)
+
+Answers: **Is the clustering better than chance?**  
+1000 random label permutations are used to estimate the null distribution of ARI.
+This is separate from multi-seed stability — it tests significance, not stability.""")
+code("""if labels_true is not None and 'ari' in metrics_full:
+    from tqdm.auto import tqdm as tqdm_auto
+    print('Running permutation test (1000 iterations)...')
+    observed_ari = metrics_full['ari']
+    valid        = labels_true >= 0
+    rng_perm     = np.random.default_rng(42)
+    null_aris    = [
+        adjusted_rand_score(labels_true[valid],
+                            rng_perm.permutation(hard_labels[valid]))
+        for _ in tqdm_auto(range(1000), desc='Permutations')
+    ]
+    null_aris = np.array(null_aris)
+    p_value   = float(np.mean(null_aris >= observed_ari))
+
+    print(f'\\nPermutation test results:')
+    print(f'  Observed ARI : {observed_ari:.4f}')
+    print(f'  Null ARI     : {null_aris.mean():.4f} +/- {null_aris.std():.4f}')
+    print(f'  p-value      : {p_value:.4f}')
+    if p_value < 0.001:
+        print('  Result       : Highly significant (p < 0.001)')
+    elif p_value < 0.05:
+        print('  Result       : Significant (p < 0.05)')
+    else:
+        print('  Result       : Not significant at p < 0.05')
+
+    # Save permutation test result
+    perm_path = os.path.join(OUT_DIR, 'permutation_test.json')
+    import json as _json
+    with open(perm_path, 'w') as f:
+        _json.dump({
+            'observed_ari': observed_ari,
+            'null_ari_mean': float(null_aris.mean()),
+            'null_ari_std':  float(null_aris.std()),
+            'p_value': p_value,
+            'n_permutations': 1000
+        }, f, indent=2)
+    print(f'  Saved: {perm_path}')
+else:
+    print('Skipping permutation test (no ground-truth labels or ARI not computed).')""")
 
 # ── Cell 13: Save results ─────────────────────────────────────────────────────
 md("""## Cell 13 — Save Results
@@ -903,6 +1015,7 @@ for seed in SEEDS:
     res = {
         'seed': seed, 'n_clusters': best_c_s,
         'silhouette': m_full['silhouette'], 'dbi': m_full['dbi'], 'chs': m_full['chs'],
+        'ari': m_full.get('ari', None), 'nmi': m_full.get('nmi', None),
         'silhouette_unflagged': m_unfl['silhouette'],
         'mean_omega': float(omega_s.mean()), 'std_omega': float(omega_s.std()),
         'flag_rate_pct': float(100*flagged_s.mean()),
@@ -919,7 +1032,9 @@ for seed in SEEDS:
         _json.dump(res, f, indent=2)
 
     print(f'  c={best_c_s}  SS={res["silhouette"]:.4f}  '
-          f'DBI={res["dbi"]:.4f}  Flag={res["flag_rate_pct"]:.1f}%')
+          f'DBI={res["dbi"]:.4f}  '
+          + (f'ARI={res["ari"]:.4f}  NMI={res["nmi"]:.4f}  ' if res["ari"] is not None else '')
+          + f'Flag={res["flag_rate_pct"]:.1f}%')
 
 print(f'\\nAll {len(SEEDS)} seed(s) complete.')""")
 
@@ -933,12 +1048,12 @@ code("""import json as _json
 if len(all_seed_results) == 0:
     print('No seed results found. Run Cell 18 first.')
 else:
-    keys = ['silhouette','dbi','chs','silhouette_unflagged','mean_omega','flag_rate_pct']
+    keys = ['silhouette','dbi','chs','ari','nmi','silhouette_unflagged','mean_omega','flag_rate_pct']
     agg  = {}
     for k in keys:
-        vals = [r[k] for r in all_seed_results if not np.isnan(r[k])]
-        agg[k] = {'mean': float(np.mean(vals)), 'std': float(np.std(vals)),
-                  'values': vals}
+        vals = [r[k] for r in all_seed_results if r.get(k) is not None and not (isinstance(r[k], float) and np.isnan(r[k]))]
+        if vals:
+            agg[k] = {'mean': float(np.mean(vals)), 'std': float(np.std(vals)), 'values': vals}
 
     print(f'Dataset  : {DATASET.upper()}  |  Backbone: {BACKBONE}')
     print(f'Seeds    : {[r["seed"] for r in all_seed_results]}')
@@ -951,12 +1066,15 @@ else:
         'silhouette':           'Silhouette Score (full)',
         'dbi':                  'Davies-Bouldin Index',
         'chs':                  'Calinski-Harabasz Score',
+        'ari':                  'Adjusted Rand Index',
+        'nmi':                  'Normalized Mutual Info',
         'silhouette_unflagged': 'Silhouette (unflagged)',
         'mean_omega':           'Mean Omega',
         'flag_rate_pct':        'Flag Rate (%)',
     }
     for k, lbl in labels.items():
-        print(f'{lbl:<28} {agg[k]["mean"]:>10.4f}  {agg[k]["std"]:>10.4f}')
+        if k in agg:
+            print(f'{lbl:<28} {agg[k]["mean"]:>10.4f}  {agg[k]["std"]:>10.4f}')
 
     # Save aggregated results
     agg_path = os.path.join(OUT_DIR, 'aggregated_results.json')
