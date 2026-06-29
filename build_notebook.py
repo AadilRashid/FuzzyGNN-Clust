@@ -1092,6 +1092,224 @@ else:
                     'per_seed': all_seed_results, 'aggregated': agg}, f, indent=2)
     print(f'\\nSaved: {agg_path}')""")
 
+# ── Cell 19b: Ablation studies ────────────────────────────────────────────────
+md("""## Cell 19b — Ablation Studies (Real Data)
+
+Runs systematic ablation over:
+- **k** (kNN graph size): 5, 10, 15, 20, 30
+- **m** (FCM fuzziness): 1.5, 2.0, 2.5, 3.0
+- **beta** (uncertainty weighting): 0.0, 0.25, 0.50, 0.75, 1.0
+- **GAT depth x heads**: 1x4, 1x8, 2x4, 2x8, 3x8, 4x8
+
+For k and GAT ablations the graph/encoder is rebuilt. For m and beta only FCM/uncertainty is recomputed.
+
+**Prerequisite**: Run Cells 1-9 first to compute `mean_feats`, `edge_index`, `edge_weight`, `h0`.
+
+Results saved to `OUT_DIR/ablation/` and used to regenerate Figure 4.""")
+code("""import json as _json
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import seaborn as sns
+
+abl_dir = os.path.join(OUT_DIR, 'ablation')
+os.makedirs(abl_dir, exist_ok=True)
+
+# ── Helper: train GAT with given arch ────────────────────────────────────────
+def run_gat(in_dim, hidden, n_heads, out_dim, n_layers, h0, edge_index, edge_weight):
+    class FlexGAT(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList()
+            self.bns    = nn.ModuleList()
+            dims = [in_dim] + [hidden * n_heads] * (n_layers - 1) + [out_dim]
+            for i in range(n_layers):
+                concat = (i < n_layers - 1)
+                heads  = n_heads if concat else 1
+                self.layers.append(GATLayer(dims[i], hidden if concat else out_dim,
+                                            n_heads=heads, concat=concat, dropout=0.3))
+                self.bns.append(nn.BatchNorm1d(hidden * n_heads if concat else out_dim))
+        def forward(self, h, ei):
+            for layer, bn in zip(self.layers, self.bns):
+                h = bn(layer(h, ei))
+            return h
+        def loss(self, z, ei, ew, lam=1e-4):
+            s, d = ei[0], ei[1]
+            return F.mse_loss(torch.sigmoid((z[s]*z[d]).sum(1)), ew) + lam * sum(p.pow(2).sum() for p in self.parameters())
+
+    enc = FlexGAT().to(device)
+    opt = optim.Adam(enc.parameters(), lr=1e-3, weight_decay=1e-4)
+    bl, wt, bs = float('inf'), 0, None
+    for epoch in range(GAT_EPOCHS):
+        enc.train(); opt.zero_grad()
+        z = enc(h0, edge_index)
+        l = enc.loss(z, edge_index, edge_weight); l.backward(); opt.step()
+        v = l.item()
+        if v < bl - 1e-6: bl, wt, bs = v, 0, {k: vv.clone() for k, vv in enc.state_dict().items()}
+        else:
+            wt += 1
+            if wt >= PATIENCE: break
+    enc.load_state_dict(bs); enc.eval()
+    with torch.no_grad(): return enc(h0, edge_index).cpu().numpy()
+
+# ── Helper: run FCM + evaluate ────────────────────────────────────────────────
+def abl_evaluate(Z_a, c=3, m=2.0, n_init=5, seed=42):
+    U_a, _, _ = fuzzy_cmeans(Z_a, c=c, m=m, n_init=n_init, seed=seed)
+    hard_a    = np.argmax(U_a, axis=1)
+    if len(np.unique(hard_a)) < 2: return None, None, None
+    ss = float(silhouette_score(Z_a, hard_a))
+    db = float(davies_bouldin_score(Z_a, hard_a))
+    ch = float(calinski_harabasz_score(Z_a, hard_a))
+    return ss, db, ch
+
+print('Running ablation studies...')
+ablation_results = {}
+
+# ── Ablation 1: kNN k ─────────────────────────────────────────────────────────
+print('\\n[1/4] Effect of k...')
+k_vals = [5, 10, 15, 20, 30]
+k_results = []
+for k_val in k_vals:
+    nbrs2 = NearestNeighbors(n_neighbors=k_val+1, metric='cosine', n_jobs=-1)
+    nbrs2.fit(mean_feats); d2, i2 = nbrs2.kneighbors(mean_feats)
+    seen2 = {}
+    for i in range(len(mean_feats)):
+        for j_idx in range(1, k_val+1):
+            j = int(i2[i, j_idx]); sim = float(1.0 - d2[i, j_idx])
+            key = (min(i,j), max(i,j))
+            if key not in seen2: seen2[key] = sim
+    src2 = [k[0] for k in seen2] + [k[1] for k in seen2]
+    dst2 = [k[1] for k in seen2] + [k[0] for k in seen2]
+    wts2 = list(seen2.values()) * 2
+    ei2 = torch.tensor([src2, dst2], dtype=torch.long).to(device)
+    ew2 = torch.tensor(wts2, dtype=torch.float).to(device)
+    Z_k = run_gat(FEAT_DIM, HIDDEN_PER_HEAD, N_HEADS_L1, GAT_OUT_DIM, 2, h0, ei2, ew2)
+    ss, db, ch = abl_evaluate(Z_k, c=best_c)
+    k_results.append({'k': k_val, 'silhouette': ss, 'dbi': db, 'chs': ch})
+    print(f'  k={k_val}  SS={ss:.4f}  DBI={db:.4f}')
+ablation_results['k'] = k_results
+
+# ── Ablation 2: FCM fuzziness m ───────────────────────────────────────────────
+print('\\n[2/4] Effect of m...')
+m_vals = [1.5, 2.0, 2.5, 3.0]
+m_results = []
+for m_val in m_vals:
+    U_m, _, _ = fuzzy_cmeans(Z, c=best_c, m=m_val, n_init=FCM_NINIT, seed=42)
+    hard_m = np.argmax(U_m, axis=1)
+    ss, db, ch = abl_evaluate(Z, c=best_c, m=m_val)
+    u_max_m = float(U_m.max(axis=1).mean())
+    h_m = fuzzy_entropy(U_m)
+    om_m = unified_uncertainty(u_epi, h_m)
+    m_results.append({'m': m_val, 'silhouette': ss, 'dbi': db, 'u_max': u_max_m, 'omega': float(om_m.mean())})
+    print(f'  m={m_val}  SS={ss:.4f}  u_max={u_max_m:.3f}')
+ablation_results['m'] = m_results
+
+# ── Ablation 3: GAT depth x heads ─────────────────────────────────────────────
+print('\\n[3/4] Effect of GAT depth x heads...')
+gat_configs = [(1,4),(1,8),(2,4),(2,8),(3,8),(4,8)]
+gat_results = []
+for n_layers, n_heads in gat_configs:
+    t0 = time.time()
+    Z_g = run_gat(FEAT_DIM, HIDDEN_PER_HEAD, n_heads, GAT_OUT_DIM, n_layers, h0, edge_index, edge_weight)
+    elapsed = time.time() - t0
+    ss, db, ch = abl_evaluate(Z_g, c=best_c)
+    gat_results.append({'layers': n_layers, 'heads': n_heads, 'silhouette': ss, 'time_min': elapsed/60})
+    print(f'  L={n_layers} H={n_heads}  SS={ss:.4f}  time={elapsed/60:.1f}min')
+ablation_results['gat'] = gat_results
+
+# ── Ablation 4: beta sensitivity ──────────────────────────────────────────────
+print('\\n[4/4] Effect of beta...')
+beta_vals = [0.0, 0.25, 0.50, 0.75, 1.0]
+beta_results = []
+h_fuzz_fixed = fuzzy_entropy(U)
+for beta_val in beta_vals:
+    om_b   = unified_uncertainty(u_epi, h_fuzz_fixed, beta=beta_val)
+    tau_b  = np.percentile(om_b, FLAG_PCT)
+    flag_b = om_b > tau_b
+    ss_unfl, _, _ = abl_evaluate(Z[~flag_b], c=best_c, n_init=3) if (~flag_b).sum() > best_c else (None, None, None)
+    beta_results.append({'beta': beta_val, 'mean_omega': float(om_b.mean()),
+                         'flag_rate': float(100*flag_b.mean()), 'silhouette_unflagged': ss_unfl})
+    print(f'  beta={beta_val}  SS_unfl={ss_unfl:.4f}  Omega={om_b.mean():.4f}')
+ablation_results['beta'] = beta_results
+
+# ── Save ablation results ─────────────────────────────────────────────────────
+abl_path = os.path.join(abl_dir, 'ablation_results.json')
+with open(abl_path, 'w') as f:
+    _json.dump(ablation_results, f, indent=2)
+print(f'\\nAblation results saved: {abl_path}')
+
+# ── Plot ablation figure (Figure 4) ──────────────────────────────────────────
+ACCENT = '#EF5350'; BLUE = '#1565C0'; GREEN = '#2E7D32'
+fig = plt.figure(figsize=(18, 10))
+fig.patch.set_facecolor('#FAFAFA')
+
+# Panel A: k effect
+ax1 = fig.add_subplot(2, 4, 1)
+k_ss = [r['silhouette'] for r in k_results]
+k_db = [r['dbi'] for r in k_results]
+ax1.plot(k_vals, k_ss, 'o-', color=ACCENT, lw=2.2, ms=8, markerfacecolor='white', markeredgewidth=2, label='Silhouette')
+ax1b = ax1.twinx()
+ax1b.plot(k_vals, k_db, 's--', color=BLUE, lw=2.0, ms=7, markerfacecolor='white', markeredgewidth=2, label='DBI')
+ax1.axvline(K_NEIGHBOURS, color='gray', linestyle=':', lw=1.5)
+ax1.set_xlabel('kNN Neighbourhood k', fontsize=10); ax1.set_ylabel('Silhouette', fontsize=10, color=ACCENT)
+ax1b.set_ylabel('DBI', fontsize=10, color=BLUE)
+ax1.set_title('(A) Effect of k', fontsize=11, fontweight='bold'); ax1.set_facecolor('#F5F5F5')
+ax1.tick_params(axis='y', labelcolor=ACCENT); ax1b.tick_params(axis='y', labelcolor=BLUE)
+
+# Panel B: m effect
+ax2 = fig.add_subplot(2, 4, 2)
+m_ss  = [r['silhouette'] for r in m_results]
+m_umax= [r['u_max'] for r in m_results]
+ax2.plot([r['m'] for r in m_results], m_ss, 'o-', color=ACCENT, lw=2.2, ms=8, markerfacecolor='white', markeredgewidth=2)
+ax2b = ax2.twinx()
+ax2b.plot([r['m'] for r in m_results], m_umax, 's--', color=GREEN, lw=2.0, ms=7, markerfacecolor='white', markeredgewidth=2)
+ax2.axvline(FCM_M, color='gray', linestyle=':', lw=1.5)
+ax2.set_xlabel('Fuzziness m', fontsize=10); ax2.set_ylabel('Silhouette', fontsize=10, color=ACCENT)
+ax2b.set_ylabel('Mean u_max', fontsize=10, color=GREEN)
+ax2.set_title('(B) Effect of m', fontsize=11, fontweight='bold'); ax2.set_facecolor('#F5F5F5')
+ax2.tick_params(axis='y', labelcolor=ACCENT); ax2b.tick_params(axis='y', labelcolor=GREEN)
+
+# Panel C: GAT heatmap
+ax3 = fig.add_subplot(2, 4, 3)
+gat_layers_u = sorted(set(r['layers'] for r in gat_results))
+gat_heads_u  = sorted(set(r['heads']  for r in gat_results))
+gat_matrix   = np.full((len(gat_layers_u), len(gat_heads_u)), np.nan)
+for r in gat_results:
+    i = gat_layers_u.index(r['layers'])
+    j = gat_heads_u.index(r['heads'])
+    gat_matrix[i, j] = r['silhouette']
+im = ax3.imshow(gat_matrix, cmap=sns.color_palette('YlOrRd', as_cmap=True), aspect='auto',
+                vmin=np.nanmin(gat_matrix), vmax=np.nanmax(gat_matrix))
+ax3.set_xticks(range(len(gat_heads_u))); ax3.set_xticklabels([f'{h} heads' for h in gat_heads_u], fontsize=9)
+ax3.set_yticks(range(len(gat_layers_u))); ax3.set_yticklabels([f'{l} layer{"s" if l>1 else ""}' for l in gat_layers_u], fontsize=9)
+for i in range(len(gat_layers_u)):
+    for j in range(len(gat_heads_u)):
+        if not np.isnan(gat_matrix[i,j]):
+            ax3.text(j, i, f'{gat_matrix[i,j]:.3f}', ha='center', va='center', fontsize=10,
+                     fontweight='bold', color='white' if gat_matrix[i,j] > np.nanpercentile(gat_matrix,60) else 'black')
+plt.colorbar(im, ax=ax3, shrink=0.85, label='Silhouette')
+ax3.set_title('(C) GAT Depth x Heads', fontsize=11, fontweight='bold')
+
+# Panel D: beta
+ax4 = fig.add_subplot(2, 4, 4)
+beta_ss_unfl = [r['silhouette_unflagged'] for r in beta_results]
+bars = ax4.bar([str(r['beta']) for r in beta_results], beta_ss_unfl,
+               color=['#90CAF9' if r['beta'] != 0.50 else ACCENT for r in beta_results],
+               edgecolor='white', linewidth=1.5)
+for bar, val in zip(bars, beta_ss_unfl):
+    if val: ax4.text(bar.get_x()+bar.get_width()/2, bar.get_height()+0.001, f'{val:.3f}',
+                     ha='center', va='bottom', fontsize=9, fontweight='bold')
+ax4.set_xlabel('Beta (uncertainty weight)', fontsize=10); ax4.set_ylabel('Silhouette (unflagged)', fontsize=9)
+ax4.set_title('(D) Effect of Beta', fontsize=11, fontweight='bold'); ax4.set_facecolor('#F5F5F5')
+ax4.spines[['top','right']].set_visible(False); ax4.yaxis.grid(True, linestyle='--', alpha=0.5)
+
+fig.suptitle(f'FuzzyGNN-Clust: Ablation Studies ({DATASET.upper()}, {BACKBONE})',
+             fontsize=14, fontweight='bold')
+plt.tight_layout()
+abl_fig_path = os.path.join(OUT_DIR, 'figure4_ablation_real.png')
+plt.savefig(abl_fig_path, dpi=300, bbox_inches='tight', facecolor=fig.get_facecolor())
+print(f'Figure 4 saved: {abl_fig_path}')
+plt.show()""")
+
 # ── Cell 20: Package and download ───────────────────────────────────────────
 md("""## Cell 20 — Package Everything into a Single ZIP
 
