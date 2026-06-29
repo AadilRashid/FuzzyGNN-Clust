@@ -175,13 +175,21 @@ class FeatureExtractor(nn.Module):
             self.backbone = nn.Sequential(*list(base.children())[:-1])
             in_dim = 2048
         elif backbone == 'virchow2':
-            from transformers import AutoModel
+            from transformers import AutoModel, PretrainedConfig, AutoConfig
             from huggingface_hub import login
             # Uncomment and set your HuggingFace token if needed:
             # login(token='YOUR_HF_TOKEN_HERE')
+            config_dict = PretrainedConfig.get_config_dict('paige-ai/Virchow2', trust_remote_code=True)[0]
+            config_dict['num_labels'] = 0
+            config_dict.pop('id2label', None)
+            config_dict.pop('label2id', None)
+            if 'model_args' in config_dict and config_dict['model_args']:
+                config_dict['model_args'].pop('num_classes', None)
+            config = AutoConfig.for_model(**config_dict)
             self.backbone = AutoModel.from_pretrained(
-                'paige-ai/Virchow2', trust_remote_code=True,
-                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32
+                'paige-ai/Virchow2', config=config, trust_remote_code=True,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                ignore_mismatched_sizes=True
             )
             in_dim = 1280  # ViT-H/14
         elif backbone == 'dinov2':

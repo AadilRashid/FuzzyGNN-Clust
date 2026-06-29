@@ -1,10 +1,12 @@
 # FuzzyGNN-Clust
 
-**Fuzzy-Enhanced Graph Neural Network Framework for Uncertainty-Aware Medical Image Clustering**
+**Uncertainty-Aware Graph Neural Clustering for Discovery of Ambiguous Morphological Phenotypes in Leukemia Cytology**
 
 > Aadil Rashid Bhat — Department of Computer Sciences, University of Kashmir  
 > ORCID: [0000-0003-0474-2370](https://orcid.org/0000-0003-0474-2370)  
-> Manuscript submitted to *International Journal of Computers and Applications* (Taylor & Francis)
+> Manuscript submitted to *Current Bioinformatics* (Bentham Science)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AadilRashid/FuzzyGNN-Clust/blob/main/FuzzyGNN_Clust_Experiment.ipynb)
 
 ---
 
@@ -16,24 +18,42 @@ FuzzyGNN-Clust is a four-stage unsupervised pipeline for soft, uncertainty-aware
 Input Images
     │
     ▼
-[Stage 1]  ResNet50 (frozen) + MC Dropout (T=20)  →  512-D features + epistemic uncertainty
+[Stage 1]  Backbone (ResNet50 / Virchow2 / DINOv2) + MC Dropout (T=20)
+           → 512-D features + epistemic uncertainty
     │
     ▼
 [Stage 2]  Symmetric kNN graph (k=10, cosine similarity)
     │
     ▼
-[Stage 3]  2-layer Graph Attention Network (8 heads, ELU)  →  128-D embeddings
+[Stage 3]  2-layer Graph Attention Network (8 heads, ELU)
+           → 128-D topology-aware embeddings
     │
     ▼
-[Stage 4]  Fuzzy C-Means (m=2)  →  membership matrix U  +  unified uncertainty Ω
+[Stage 4]  Fuzzy C-Means (m=2)
+           → membership matrix U  +  unified uncertainty Ω
 ```
 
-Key results on public leukemia datasets:
+---
 
-| Dataset | Silhouette ↑ | DBI ↓ | vs K-means |
-|---------|-------------|-------|------------|
-| C-NMC (4,944 images) | **0.168** | **2.41** | 5.25× |
-| AML-LMU (17,447 images) | **0.214** | **1.89** | 2.23× |
+## Key Results
+
+### C-NMC Dataset — Backbone Comparison
+
+The framework is backbone-agnostic. Results improve directly with stronger representations:
+
+| Backbone | Training Data | Silhouette ↑ | DBI ↓ | CHS ↑ | Silhouette (unflagged) ↑ |
+|----------|--------------|-------------|-------|-------|--------------------------|
+| ResNet50 | ImageNet | 0.4104 | 0.9683 | 2772.1 | 0.4662 |
+| **Virchow2** | **3.1M pathology WSIs** | **0.6576** | **1.3358** | **4482.7** | **0.7540** |
+
+Virchow2 improves Silhouette by **+60%** and CHS by **+62%** over ResNet50, confirming that domain-specific pathology foundation models further strengthen the framework.
+
+### Unified Uncertainty Score
+
+| Metric | ResNet50 | Virchow2 |
+|--------|----------|----------|
+| Mean Ω | 0.4147 ± 0.1709 | 0.3733 ± 0.2079 |
+| Flag rate | 10.0% | 10.0% |
 
 ---
 
@@ -41,16 +61,27 @@ Key results on public leukemia datasets:
 
 ```
 FuzzyGNN-Clust/
-├── experiment.py      # Main pipeline — run this
-├── models.py          # FeatureExtractor (ResNet50 + MC Dropout) and GATEncoder
-├── utils.py           # Dataset loading, Fuzzy C-Means, uncertainty, metrics
+├── FuzzyGNN_Clust_Experiment.ipynb   # Full Colab experiment notebook
+├── build_notebook.py                  # Script to regenerate the notebook
+├── experiment.py                      # Standalone pipeline (CLI)
+├── models.py                          # FeatureExtractor + GATEncoder
+├── utils.py                           # FCM, uncertainty, metrics, dataset loaders
 ├── requirements.txt
 └── README.md
 ```
 
 ---
 
-## Installation
+## Quick Start
+
+### Run in Google Colab (recommended)
+
+Click the badge above or open:  
+**https://colab.research.google.com/github/AadilRashid/FuzzyGNN-Clust/blob/main/FuzzyGNN_Clust_Experiment.ipynb**
+
+Set Runtime → T4 GPU, then run all cells. Synthetic data runs in ~3 min with no setup.
+
+### Local installation
 
 ```bash
 git clone https://github.com/AadilRashid/FuzzyGNN-Clust.git
@@ -58,83 +89,71 @@ cd FuzzyGNN-Clust
 pip install -r requirements.txt
 ```
 
-Tested with Python 3.10+, PyTorch 1.12+, CUDA 11.6 (also runs on CPU).
-
----
-
-## Quick Start
-
-### Synthetic data (no datasets needed)
+### Run experiment (CLI)
 
 ```bash
+# Synthetic data (no datasets needed)
 python experiment.py
-```
 
-Runs the full pipeline on 600 synthetic images. Useful for verifying the installation and understanding the output format.
+# C-NMC dataset
+python experiment.py --data_dir /path/to/C-NMC --dataset_name C-NMC
 
-### C-NMC dataset
-
-Download from the [TCIA C-NMC Challenge](https://doi.org/10.7937/tcia.2019.dc64i46r) and point `--data_dir` at the root folder containing the images:
-
-```bash
-python experiment.py \
-    --data_dir /path/to/C-NMC \
-    --dataset_name C-NMC \
-    --out_dir results/cnmc
-```
-
-### AML-Cytomorphology_LMU dataset
-
-Download from [The Cancer Imaging Archive](https://doi.org/10.1038/s42256-019-0101-9):
-
-```bash
-python experiment.py \
-    --data_dir /path/to/AML-LMU \
-    --dataset_name AML-LMU \
-    --out_dir results/aml
+# AML-LMU dataset
+python experiment.py --data_dir /path/to/AML-LMU --dataset_name AML-LMU
 ```
 
 ---
 
-## All Arguments
+## Notebook Configuration
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--data_dir` | `None` | Root image directory. Omit for synthetic run. |
-| `--dataset_name` | `synthetic` | Tag for output files. |
-| `--out_dir` | `results` | Output directory. |
-| `--feat_dim` | `512` | ResNet50 projection dimension. |
-| `--gat_out_dim` | `128` | GAT final embedding dimension. |
-| `--k` | `10` | kNN graph neighbourhood size. |
-| `--mc_passes` | `20` | Monte Carlo dropout passes (T). |
-| `--dropout` | `0.3` | Dropout rate (feature extractor + GAT). |
-| `--gat_epochs` | `200` | Maximum GAT training epochs. |
-| `--gat_lr` | `1e-3` | Adam learning rate for GAT. |
-| `--gat_wd` | `1e-4` | Weight decay (λ regularisation). |
-| `--patience` | `20` | Early stopping patience. |
-| `--fcm_m` | `2.0` | FCM fuzziness parameter m. |
-| `--fcm_n_init` | `10` | FCM random restarts (best J_m kept). |
-| `--beta` | `0.5` | Uncertainty blend: 0 = FCM entropy only, 1 = MC only. |
-| `--flag_pct` | `90.0` | Percentile threshold τ for ambiguous flagging. |
-| `--batch_size` | `64` | DataLoader batch size. |
-| `--n_synthetic` | `600` | Synthetic dataset size when no data_dir given. |
-| `--seed` | `42` | Global random seed. |
-| `--device` | `auto` | `auto`, `cuda`, or `cpu`. |
+In Cell 4 of the Colab notebook:
+
+| Option | Values | Notes |
+|--------|--------|-------|
+| `DATASET` | `'synthetic'`, `'cnmc'`, `'aml'` | `synthetic` needs no data |
+| `BACKBONE` | `'resnet50'`, `'virchow2'`, `'dinov2'` | Virchow2 needs HF access |
+| `SEEDS` | `[42]` or `[42,123,256,512,1024]` | Multi-seed for mean±std |
+| `USE_KAGGLE` | `True` / `False` | Auto-download C-NMC from Kaggle |
+
+### Downloading C-NMC
+
+Set `USE_KAGGLE = True` and add your Kaggle API token in Cell 5.  
+Dataset slug: `andrewmvd/leukemia-classification`
+
+### Using Virchow2
+
+1. Create a free account at https://huggingface.co
+2. Request access at https://huggingface.co/paige-ai/Virchow2 (usually instant)
+3. Set `BACKBONE = 'virchow2'` and add your HF token in Cell 6
+
+---
+
+## Supported Backbones
+
+| Backbone | Source | Dim | Access |
+|----------|--------|-----|--------|
+| ResNet50 | ImageNet (torchvision) | 2048→512 | Open |
+| DINOv2-large | Meta AI | 1024→512 | Open |
+| Virchow2 | Paige AI (3.1M pathology WSIs) | 1280→512 | Free HF registration |
 
 ---
 
 ## Outputs
 
-All outputs are saved to `--out_dir`:
+Every run saves to `OUT_DIR`:
 
 | File | Description |
 |------|-------------|
-| `{name}_results.json` | All metrics: silhouette, DBI, CHS, per-cluster stats, flag rate |
-| `{name}_embeddings.npy` | (N, 128) GAT embeddings |
-| `{name}_memberships.npy` | (N, c) fuzzy membership matrix U |
-| `{name}_hard_labels.npy` | (N,) hard cluster assignments (argmax of U) |
-| `{name}_omega.npy` | (N,) unified uncertainty scores Ω |
-| `{name}_gat_loss.npy` | GAT training loss history |
+| `embeddings.npy` | (N, 128) GAT embeddings |
+| `memberships.npy` | (N, c) fuzzy membership matrix U |
+| `hard_labels.npy` | (N,) hard cluster assignments |
+| `omega.npy` | (N,) unified uncertainty scores Ω |
+| `results.json` | All metrics: SS, DBI, CHS, ARI, NMI |
+| `aggregated_results.json` | mean±std across all seeds |
+| `experiment_report.txt` | Human-readable summary |
+| `tsne.png` / `umap.png` | Feature evolution visualisations |
+| `permutation_test.json` | Statistical significance (p-value) |
+| `{tag}_results.zip` | Everything in one file |
 
 ---
 
@@ -142,45 +161,41 @@ All outputs are saved to `--out_dir`:
 
 ### Stage 1 — Feature Extraction with MC Dropout
 
-ResNet50 pretrained on ImageNet extracts 2048-D GAP features, projected to 512-D with L2 normalisation. Dropout (p=0.3) is kept active at inference for T=20 stochastic passes. The mean feature is used for graph construction; variance across passes gives epistemic uncertainty u_epi.
+Backbone (frozen) extracts features, projected to 512-D with L2 normalisation.  
+Dropout (p=0.3) kept active at inference for T=20 stochastic passes.  
+Mean feature used for graph; variance across passes gives epistemic uncertainty u_epi.
 
 ### Stage 2 — Feature-Similarity Graph
 
-Symmetric kNN graph with cosine similarity edge weights. Each node is connected to its k=10 nearest neighbours (or vice versa). This encodes the feature manifold structure so the GAT can propagate information between morphologically similar cells.
+Symmetric kNN graph (k=10, cosine similarity). Encodes feature manifold structure.
 
 ### Stage 3 — Graph Attention Network
 
-Two-layer GAT trained with a self-supervised graph reconstruction objective:
-
+Two-layer GAT trained with self-supervised graph reconstruction:
 ```
 L = mean_over_edges[ (A_ij - σ(z_i · z_j))² ] + λ‖W‖²_F
 ```
-
-Layer 1: 8 attention heads × 64 dims → 512 (concat, ELU, BatchNorm)  
+Layer 1: 8 heads × 64 dims → 512 (concat, ELU, BatchNorm)  
 Layer 2: 1 head → 128 (ELU, BatchNorm)
 
 ### Stage 4 — Fuzzy C-Means + Unified Uncertainty
 
-FCM (m=2, k-means++ init, 10 restarts) on 128-D GAT embeddings. Unified uncertainty:
-
+FCM (m=2) on 128-D GAT embeddings. Unified uncertainty:
 ```
 Ω_i = β · norm(u_epi_i) + (1−β) · norm(H_fuzz_i)
 ```
-
-where H_fuzz is Shannon entropy of membership row i. Samples with Ω_i > τ (90th percentile) are flagged for expert review.
+Samples with Ω_i > τ (90th percentile) flagged for expert review.
 
 ---
 
 ## Citation
 
-If you use this code, please cite:
-
 ```bibtex
 @article{bhat2025fuzzygnn,
-  title   = {FuzzyGNN-Clust: A Fuzzy-Enhanced Graph Neural Network Framework
-             for Uncertainty-Aware Medical Image Clustering},
+  title   = {FuzzyGNN-Clust: Uncertainty-Aware Graph Neural Clustering for
+             Discovery of Ambiguous Morphological Phenotypes in Leukemia Cytology},
   author  = {Bhat, Aadil Rashid},
-  journal = {International Journal of Computers and Applications},
+  journal = {Current Bioinformatics},
   year    = {2025},
   note    = {Under review}
 }
@@ -188,13 +203,14 @@ If you use this code, please cite:
 
 ---
 
-## License
+## Datasets
 
-MIT License — see [LICENSE](LICENSE) for details.
+- **C-NMC**: Gupta A, Gupta R. ALL Challenge dataset of ISBI 2019. *Cancer Imaging Archive*, 2019. https://doi.org/10.7937/tcia.2019.dc64i46r  
+  Kaggle: `andrewmvd/leukemia-classification`
+- **AML-LMU**: Matek C, et al. Human-level recognition of blast cells in AML. *Nature Machine Intelligence*, 2019. https://doi.org/10.1038/s42256-019-0101-9
 
 ---
 
-## Datasets
+## License
 
-- **C-NMC**: Gupta A, Gupta R. ALL Challenge dataset of ISBI 2019. *Cancer Imaging Archive*, 2019. https://doi.org/10.7937/tcia.2019.dc64i46r
-- **AML-LMU**: Matek C, et al. Human-level recognition of blast cells in acute myeloid leukaemia with convolutional neural networks. *Nature Machine Intelligence*, 2019. https://doi.org/10.1038/s42256-019-0101-9
+MIT License — see [LICENSE](LICENSE) for details.
