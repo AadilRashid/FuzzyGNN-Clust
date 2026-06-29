@@ -963,32 +963,141 @@ else:
                     'per_seed': all_seed_results, 'aggregated': agg}, f, indent=2)
     print(f'\\nSaved: {agg_path}')""")
 
-# ── Cell 20: Final summary ────────────────────────────────────────────────────
-md("""## Cell 20 — Final Summary and Next Steps
+# ── Cell 20: Package and download ───────────────────────────────────────────
+md("""## Cell 20 — Package Everything into a Single ZIP
 
-All outputs are in `OUT_DIR`. Download them via the Files panel on the left.""")
+Zips all results into one file for one-click download.  
+This is the most important cell — run it before your Colab session ends.""")
+code("""import shutil, zipfile, datetime
+
+# Upgrade all figures to 300 dpi publication quality
+for png in ['tsne.png', 'umap.png', 'gat_loss_curve.png', 'membership_analysis.png']:
+    src = os.path.join(OUT_DIR, png)
+    if os.path.exists(src):
+        # Re-save at 300 dpi by loading and resaving
+        from PIL import Image as PILImage
+        img = PILImage.open(src)
+        img.save(src.replace('.png', '_300dpi.png'), dpi=(300,300))
+
+# Write a plain-text summary report
+report_path = os.path.join(OUT_DIR, 'experiment_report.txt')
+with open(report_path, 'w') as f:
+    f.write('FuzzyGNN-Clust Experiment Report\n')
+    f.write('=' * 50 + '\n')
+    f.write(f'Date      : {datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}\n')
+    f.write(f'Dataset   : {DATASET.upper()}\n')
+    f.write(f'Backbone  : {BACKBONE}\n')
+    f.write(f'Seeds     : {SEEDS}\n')
+    f.write(f'N samples : {len(hard_labels)}\n')
+    f.write(f'N clusters: {best_c}\n')
+    f.write('\nMetrics (primary seed):\n')
+    f.write(f'  Silhouette (full)      : {metrics_full["silhouette"]:.4f}\n')
+    f.write(f'  Silhouette (unflagged) : {metrics_unflagged["silhouette"]:.4f}\n')
+    f.write(f'  Davies-Bouldin         : {metrics_full["dbi"]:.4f}\n')
+    f.write(f'  Calinski-Harabasz      : {metrics_full["chs"]:.1f}\n')
+    f.write(f'  Mean Omega             : {omega.mean():.4f} +/- {omega.std():.4f}\n')
+    f.write(f'  Flag rate              : {100*flagged.mean():.1f}%\n')
+    f.write('\nPer-cluster stats:\n')
+    for c in range(best_c):
+        mask = hard_labels == c
+        f.write(f'  Cluster {c}: n={mask.sum()} ({100*mask.mean():.1f}%)  '
+                f'u_max={U[mask].max(axis=1).mean():.3f}  '
+                f'omega={omega[mask].mean():.4f}\n')
+    if len(all_seed_results) > 1:
+        f.write('\nMulti-seed aggregated results:\n')
+        for k, lbl in [('silhouette','Silhouette'),('dbi','DBI'),
+                       ('chs','CHS'),('flag_rate_pct','Flag Rate %')]:
+            vals = [r[k] for r in all_seed_results]
+            f.write(f'  {lbl:<20}: {np.mean(vals):.4f} +/- {np.std(vals):.4f}\n')
+    f.write('\nOutput files:\n')
+    for root, dirs, files in os.walk(OUT_DIR):
+        for fname in sorted(files):
+            if fname != 'experiment_report.txt':
+                fpath = os.path.join(root, fname)
+                rel   = os.path.relpath(fpath, OUT_DIR)
+                f.write(f'  {rel}\n')
+
+print(f'Report written: {report_path}')
+
+# Create ZIP
+tag      = f'{DATASET}_{BACKBONE}_{datetime.datetime.now().strftime("%Y%m%d_%H%M")}'
+zip_path = f'/content/{tag}_results.zip'
+with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, dirs, files in os.walk(OUT_DIR):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            arcname = os.path.join(tag, os.path.relpath(fpath, OUT_DIR))
+            zf.write(fpath, arcname)
+
+zip_size = os.path.getsize(zip_path) / (1024*1024)
+print(f'ZIP created: {zip_path}  ({zip_size:.1f} MB)')
+print()
+print('*** DOWNLOAD THIS FILE NOW via Files panel (left sidebar) ***')
+print(f'*** File: {zip_path} ***')""")
+
+# ── Cell 21: Optional Google Drive save ──────────────────────────────────────
+md("""## Cell 21 — Optional: Save to Google Drive
+
+Run this cell to permanently save results to your Google Drive.  
+This protects against Colab session expiry.
+
+Skip if you already downloaded the ZIP in Cell 20.""")
+code("""SAVE_TO_DRIVE = False  # Set True to enable
+
+if SAVE_TO_DRIVE:
+    from google.colab import drive
+    drive.mount('/content/drive')
+    drive_dir = f'/content/drive/MyDrive/FuzzyGNN_Results/{tag}'
+    os.makedirs(drive_dir, exist_ok=True)
+
+    # Copy ZIP to Drive
+    import shutil
+    shutil.copy(zip_path, drive_dir)
+    print(f'ZIP copied to Google Drive: {drive_dir}')
+
+    # Also copy individual key files
+    for fname in ['results.json', 'aggregated_results.json',
+                  'experiment_report.txt', 'tsne.png', 'umap.png',
+                  'membership_analysis.png', 'gat_loss_curve.png']:
+        src = os.path.join(OUT_DIR, fname)
+        if os.path.exists(src):
+            shutil.copy(src, drive_dir)
+            print(f'  Copied: {fname}')
+else:
+    print('Google Drive save skipped. Set SAVE_TO_DRIVE=True to enable.')""")
+
+# ── Cell 22: Final summary ────────────────────────────────────────────────────
+md("""## Cell 22 — Final Summary""")
 code("""print('=' * 60)
 print('  FuzzyGNN-Clust Experiment Complete')
 print('=' * 60)
 print(f'  Dataset  : {DATASET.upper()}')
 print(f'  Backbone : {BACKBONE}')
 print(f'  Seeds    : {SEEDS}')
-print(f'  Out dir  : {OUT_DIR}')
 print()
-print('  Output files:')
-for root, dirs, files in os.walk(OUT_DIR):
-    for fname in sorted(files):
-        fpath = os.path.join(root, fname)
-        size  = os.path.getsize(fpath)
-        rel   = os.path.relpath(fpath, OUT_DIR)
-        print(f'    {rel:<40} {size/1024:>8.1f} KB')
+print(f'  Silhouette (full)      : {metrics_full["silhouette"]:.4f}')
+print(f'  Silhouette (unflagged) : {metrics_unflagged["silhouette"]:.4f}')
+print(f'  Davies-Bouldin         : {metrics_full["dbi"]:.4f}')
+print(f'  Calinski-Harabasz      : {metrics_full["chs"]:.1f}')
+print(f'  Mean Omega             : {omega.mean():.4f} +/- {omega.std():.4f}')
+print(f'  Flag rate              : {100*flagged.mean():.1f}%')
 print()
-print('  Next steps:')
-print('  1. Download aggregated_results.json -> add mean+-std to manuscript tables')
-print('  2. Download tsne.png, umap.png      -> replace figure3, figure6 in submission')
-print('  3. Re-run with SEEDS=[42,123,256,512,1024] for full reproducibility')
-print('  4. Re-run with BACKBONE=dinov2 to add foundation model comparison')
+print('  Files to download:')
+print(f'    /content/{tag}_results.zip  <- everything')
+for fname in ['tsne.png','umap.png','membership_analysis.png',
+              'aggregated_results.json','experiment_report.txt']:
+    fpath = os.path.join(OUT_DIR, fname)
+    if os.path.exists(fpath):
+        print(f'    {fpath}')
+print()
+print('  Next steps for manuscript:')
+print('  1. Add mean+-std from aggregated_results.json to Tables 1-2')
+print('  2. Replace figure3_tsne.png with tsne.png (from OUT_DIR)')
+print('  3. Replace figure6_umap.png with umap.png (from OUT_DIR)')
+print('  4. Re-run with BACKBONE=dinov2 for foundation model comparison')
 print('=' * 60)""")
+
+
 
 # ── Write notebook ─────────────────────────────────────────────────────────────
 with open('FuzzyGNN_Clust_Experiment.ipynb', 'w') as f:
