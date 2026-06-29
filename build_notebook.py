@@ -124,12 +124,15 @@ code("""if DATASET == 'synthetic':
     print('Using synthetic data — no download needed.')
 
 elif USE_KAGGLE and DATASET == 'cnmc':
-    os.makedirs('/root/.kaggle', exist_ok=True)
-    !cp /content/kaggle.json /root/.kaggle/kaggle.json
-    !chmod 600 /root/.kaggle/kaggle.json
-    os.makedirs('/content/data/cnmc', exist_ok=True)
-    !kaggle datasets download -d arjunbasandrai/c-nmc-2019 -p /content/data/cnmc --unzip
-    print('C-NMC downloaded.')
+    !pip install -q kagglehub
+    import kagglehub
+    os.environ['KAGGLE_API_TOKEN'] = 'YOUR_KAGGLE_API_TOKEN_HERE'
+    dataset_path = kagglehub.dataset_download('andrewmvd/leukemia-classification')
+    DATA_DIR = dataset_path
+    print(f'C-NMC downloaded to: {DATA_DIR}')
+    count = sum(1 for r, _, fs in os.walk(DATA_DIR)
+                for f in fs if f.lower().endswith(('.png','.jpg','.bmp','.tif','.tiff')))
+    print(f'Found {count} images')
 
 elif USE_KAGGLE and DATASET == 'aml':
     os.makedirs('/root/.kaggle', exist_ok=True)
@@ -717,7 +720,7 @@ ax.set_title('(D) Membership Entropy', fontsize=11, fontweight='bold')
 ax.set_xlabel('UMAP 1', fontsize=9); ax.set_ylabel('UMAP 2', fontsize=9)
 ax.spines[['top','right']].set_visible(False)
 
-fig.suptitle(f'FuzzyGNN-Clust: UMAP Feature Evolution ({DATASET.upper()})\n'
+fig.suptitle(f'FuzzyGNN-Clust: UMAP Feature Evolution ({DATASET.upper()}) - '
              'Consistency with t-SNE confirms cluster structure is not a projection artefact.',
              fontsize=12, fontweight='bold')
 plt.tight_layout()
